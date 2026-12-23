@@ -10,6 +10,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -236,11 +237,18 @@ func (c *Client) Open(project string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.open(project)
+}
+
+// OpenBlank opens a hidden window without a project.
+func (c *Client) OpenBlank() (*Session, error) { return c.open("") }
+
+func (c *Client) open(project string) (*Session, error) {
 	connected, err := c.settled()
 	if err != nil {
 		return nil, err
 	}
-	if connected {
+	if connected && project != "" {
 		v, err := c.call("session.list", map[string]any{}, 30*time.Second)
 		if err != nil {
 			return nil, err
@@ -255,7 +263,11 @@ func (c *Client) Open(project string) (*Session, error) {
 			}
 		}
 	}
-	v, err := c.call("open", map[string]any{"path": project, "headless": true}, 90*time.Second)
+	in := map[string]any{"headless": true}
+	if project != "" {
+		in["path"] = project
+	}
+	v, err := c.call("open", in, 90*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +275,34 @@ func (c *Client) Open(project string) (*Session, error) {
 	if err := json.Unmarshal(v, &o); err != nil || o.SessionID == "" {
 		return nil, fmt.Errorf("打开工程没有返回会话：%.300s", v)
 	}
-	return &Session{c: c, ID: o.SessionID, project: project, opened: true, server: !connected}, nil
+	s := &Session{c: c, ID: o.SessionID, project: project, opened: true, server: !connected}
+	if err := s.waitWindow(); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	return s, nil
+}
+
+var loadedTitle = regexp.MustCompile(` - V\d`)
+
+// waitWindow waits until the window has started. Calls made before that can
+// hang forever; the version number in the title is the only outside sign.
+func (s *Session) waitWindow() error {
+	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
+		v, err := s.c.call("session.list", map[string]any{}, 30*time.Second)
+		if err != nil {
+			return err
+		}
+		var list []struct{ SessionID, Title string }
+		if err := json.Unmarshal(v, &list); err != nil {
+			return err
+		}
+		for _, w := range list {
+			if w.SessionID == s.ID && loadedTitle.MatchString(w.Title) {
+				return nil
+			}
+		}
+	}
+	return errors.New("编辑器窗口没有按时启动")
 }
 
 // Close closes the window only if Open created it.
@@ -282,7 +321,8 @@ func (s *Session) Close() error {
 	return err
 }
 
-func (s *Session) invoke(code string, args map[string]any, out any, timeout time.Duration) error {
+// Invoke runs JavaScript in the editor and decodes what it returns into out.
+func (s *Session) Invoke(code string, args map[string]any, out any, timeout time.Duration) error {
 	in := map[string]any{"session": s.ID, "code": code, "timeout": timeout.Milliseconds()}
 	if args != nil {
 		in["args"] = args
@@ -321,7 +361,7 @@ func (s *Session) Show(doc string) error {
 // run executes code that answers with an empty string, or with what went wrong.
 func (s *Session) run(code string, args map[string]any) error {
 	var failure string
-	if err := s.invoke(code, args, &failure, 60*time.Second); err != nil {
+	if err := s.Invoke(code, args, &failure, 60*time.Second); err != nil {
 		return err
 	}
 	if failure != "" {
@@ -345,7 +385,7 @@ return r.ok ? '' : r.error.code + ' ' + r.error.message;`, nil)
 // Source returns the document as the editor currently holds it.
 func (s *Session) Source(doc string) (string, error) {
 	var r struct{ Doc, Source string }
-	err := s.invoke(`const cur = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+	err := s.Invoke(`const cur = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 return { doc: cur ? cur.uuid : '', source: (await eda.sys_FileManager.getDocumentSource()) || '' };`, nil, &r, 30*time.Second)
 	if err != nil {
 		return "", err

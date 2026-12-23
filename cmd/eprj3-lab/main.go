@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,30 +12,93 @@ import (
 	"time"
 
 	"github.com/zhoushoujianwork/eprj3-lab/internal/apply"
+	"github.com/zhoushoujianwork/eprj3-lab/internal/build"
 	"github.com/zhoushoujianwork/eprj3-lab/internal/client"
+	"github.com/zhoushoujianwork/eprj3-lab/internal/design"
 )
 
 const macExe = "/Applications/嘉立创EDA(专业版).app/Contents/MacOS/LCEDA-Pro"
 
 const usage = `用法：
-  eprj3-lab apply --project <工程.eprj3> --change <改动.json|->
+  eprj3-lab apply --project <工程.eprj3> --change <改动.json|->   修改已有工程
+  eprj3-lab build --design <设计.json> [--name <工程名>]          按设计文件新建工程
 
 改动文件示例：
   {"file":"sch/Schematic1/P1.esch2","ops":[
     {"op":"set","type":"ATTR","id":"9103333c53ab0efa","expect":{"value":"R1"},"set":{"value":"R9"}}]}
 
-结果以 JSON 输出，status 为 applied、rejected、rolled_back 或 unknown；只有 applied 时退出码为 0。
+apply 的结果以 JSON 输出，status 为 applied、rejected、rolled_back 或 unknown；只有 applied 时退出码为 0。
 `
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "apply" {
+	var run func([]string) error
+	if len(os.Args) > 1 {
+		run = map[string]func([]string) error{"apply": runApply, "build": runBuild}[os.Args[1]]
+	}
+	if run == nil {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	if err := runApply(os.Args[2:]); err != nil {
+	if err := run(os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：", err)
 		os.Exit(1)
 	}
+}
+
+func runBuild(args []string) (err error) {
+	fs := flag.NewFlagSet("build", flag.ExitOnError)
+	file := fs.String("design", "", "设计文件")
+	name := fs.String("name", "", "工程名，默认用设计文件里的 name")
+	exe := fs.String("lceda", envOr("LCEDA_PRO", macExe), "官方客户端可执行文件")
+	fs.Parse(args)
+	in, err := os.Open(*file)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	d, err := design.Read(in)
+	if err != nil {
+		return err
+	}
+	if *name != "" {
+		d.Name = *name
+	}
+	c, err := client.Start(*exe)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	s, err := c.OpenBlank()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	b := build.Builder{S: s, Log: func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }}
+	if err := b.Schematic(d); err != nil {
+		return err
+	}
+	if err := b.Import(); err != nil {
+		return err
+	}
+	if err := b.Layout(d); err != nil {
+		return err
+	}
+	if err := b.Route(d, 5*time.Minute); err != nil {
+		return err
+	}
+	r, err := b.Check()
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(r); err != nil {
+		return err
+	}
+	if r.DRC != "passed" {
+		return errors.New("DRC 没有通过")
+	}
+	return nil
 }
 
 func runApply(args []string) error {
